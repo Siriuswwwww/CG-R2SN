@@ -1,0 +1,5 @@
+numpy
+scipy
+nibabel
+matplotlib
+vtk>=9.3

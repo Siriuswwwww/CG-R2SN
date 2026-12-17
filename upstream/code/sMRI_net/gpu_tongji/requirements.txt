@@ -1,0 +1,5 @@
+numpy>=1.23
+scipy>=1.8
+matplotlib>=3.6
+nibabel>=5
+cupy-cuda12x[ctk]>=14.0,<15

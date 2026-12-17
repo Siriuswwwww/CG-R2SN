@@ -1,0 +1,7 @@
+numpy>=1.23
+scipy>=1.8
+nibabel>=5
+Pillow>=9.1
+matplotlib>=3.6
+statsmodels>=0.13
+threadpoolctl>=3

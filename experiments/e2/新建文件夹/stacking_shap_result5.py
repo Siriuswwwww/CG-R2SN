@@ -1,0 +1,1053 @@
+# -*- coding: utf-8 -*-
+"""扣带回三特征组Stacking：Elastic Net筛选，完整独立脚本。
+运行：python stacking_shap_result5.py
+依赖：pip install "scikit-learn>=1.2" numpy pandas matplotlib openpyxl packaging shap scipy
+
+80/20独立患者划分；训练集五折OOF；每模态保留5个Pipeline；
+测试概率在每个模态内取五折平均，再输入LR。无额外基模型重训。
+阈值固定0.5。追加分组近似SHAP；协变量不参与影像排名，仍保留其解释量。
+首次运行请确认下面路径和固定的脑区行顺序与实际数据一致。
+"""
+import json
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import sklearn
+from packaging.version import Version
+from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.feature_selection import SelectFromModel
+from sklearn.linear_model import LogisticRegression
+from sklearn.svm import SVC
+from sklearn.model_selection import train_test_split, StratifiedKFold, GridSearchCV
+from sklearn.metrics import roc_auc_score, roc_curve, confusion_matrix, accuracy_score
+
+# ==================== 1. 全局配置 ====================
+USE_SEARCH = False
+RANDOM_STATE = 42
+TEST_SIZE = 0.20
+OOF_SPLITS = 5
+USE_COVARIATES = True
+DECISION_THRESHOLD = 0.5
+
+# 相较上一版L1(C=0.1)，这里改为混合惩罚并减弱整体惩罚。
+# C越大正则化越弱；l1_ratio越小L1惩罚占比越小。
+C_SELECTOR = 0.5
+L1_RATIO = 0.5
+SELECT_THRESHOLD = 1e-8
+SELECTOR_MAX_ITER = 20000
+C_SVM = 1.0
+GAMMA_SVM = 'scale'
+C_META = 1.0
+
+# 搜索版使用：2×2×2=8组。包含固定版的参数组合。
+SEARCH_SPLITS = 3
+SEARCH_N_JOBS = 2
+SEARCH_GRID = {
+    'select__estimator__C': [0.1, 0.5],
+    'select__estimator__l1_ratio': [0.3, 0.5],
+    'svm__C': [1.0, 10.0],
+}
+
+target_classes = ['NC', 'MCI', 'AD']
+label_map = {'NC': 0, 'MCI': 1, 'AD': 2}
+inv_label_map = {0: 'NC', 1: 'MCI', 2: 'AD'}
+label_name = '临床诊断'
+excel_path = r'example/data\data_nii\特征汇总.xlsx'
+centers = ['T2', 'T3', 'T4']
+DATA_ROOT = Path(r'example/data\data_clean\R2SN')
+OUTPUT_DIR = Path(r'example/project\result\10.13\result_7')
+
+MODALITY_NAMES = ['扣带回影像组学', '扣带回内部网络', '扣带回外部网络']
+MODALITY_KEYS = ['rad', 'intra', 'inter']
+TASKS = [('AD vs NC', 2, 0), ('MCI vs NC', 1, 0), ('AD vs MCI', 2, 1)]
+plt.rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans']
+plt.rcParams['axes.unicode_minus'] = False
+
+if Version(sklearn.__version__) < Version('1.2'):
+    raise RuntimeError('请先安装scikit-learn >= 1.2。')
+
+
+def save_csv(df, path):
+    df.to_csv(path, index=False, encoding='utf-8-sig')
+
+
+def clean_numeric(X):
+    X = np.asarray(X, dtype=float).copy()
+    X[~np.isfinite(X)] = np.nan
+    return X
+
+
+def encode_sex(v):
+    if pd.isna(v):
+        return np.nan
+    s = str(v).strip().lower()
+    if '男' in s or s in ['male', 'm', '1', '1.0']:
+        return 1.0
+    if '女' in s or s in ['female', 'f', '0', '0.0']:
+        return 0.0
+    return np.nan
+
+
+# ==================== 2. 数据加载 ====================
+def load_data():
+    """保持前版路径、数值展开和特征命名；仅返回成功加载的患者信息。"""
+    df = pd.read_excel(excel_path)
+    required = ['subject_id', label_name, '年龄', '性别']
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f'主Excel缺少列：{missing}')
+    df = df[df[label_name].isin(target_classes)].copy()
+    if df['subject_id'].isna().any():
+        raise ValueError('subject_id存在缺失。')
+    df['subject_id'] = df['subject_id'].astype(str).str.strip()
+    if df['subject_id'].eq('').any():
+        raise ValueError('subject_id存在空值。')
+    duplicates = df.loc[df['subject_id'].duplicated(False), 'subject_id'].unique()
+    if len(duplicates):
+        raise ValueError(
+            f'重复subject_id：{duplicates[:20].tolist()}。当前文件按ID命名，'
+            '会重复加载同一文件。请核实重复记录；多访视需独立记录ID及患者分组。'
+        )
+    arrays = [[], [], []]
+    cov, y, rows, skipped = [], [], [], []
+    names = None
+    reference_columns = [None, None, None]
+    reference_rows = None
+    expected = [(14, 47), (14, 14), (14, 232)]
+    for _, r in df.iterrows():
+        sid = r['subject_id']
+        matches = []
+        for c in centers:
+            base = DATA_ROOT / c / f'{c}_CG'
+            paths = [base / sub / f'{sid}.csv'
+                     for sub in ['radiomics', 'CG_R2SN', 'other_R2SN']]
+            if all(p.exists() for p in paths):
+                matches.append((c, paths))
+        if not matches:
+            skipped.append(sid)
+            continue
+        if len(matches) > 1:
+            raise ValueError(f'{sid}在多个中心均有完整文件，请核实ID是否唯一。')
+        c, paths = matches[0]
+        tables = [pd.read_csv(paths[0]), pd.read_csv(paths[1], header=None),
+                  pd.read_csv(paths[2], index_col=0)]
+        for m, table in enumerate(tables):
+            if table.shape != expected[m]:
+                raise ValueError(
+                    f'[形状异常]{MODALITY_NAMES[m]} {sid} {paths[m]}：'
+                    f'当前{table.shape}，期望{expected[m]}'
+                )
+            cols = tuple(table.columns.astype(str))
+            if reference_columns[m] is None:
+                reference_columns[m] = cols
+            elif reference_columns[m] != cols:
+                raise ValueError(f'列名或顺序不一致：{paths[m]}')
+            try:
+                arrays[m].append(table.to_numpy(dtype=float).flatten())
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f'存在非数值特征：{paths[m]}') from exc
+        current_rows = tuple(tables[2].index.astype(str))
+        if reference_rows is None:
+            reference_rows = current_rows
+        elif current_rows != reference_rows:
+            raise ValueError(f'外部网络行顺序不一致：{paths[2]}')
+        age = pd.to_numeric(r['年龄'], errors='coerce')
+        sex = encode_sex(r['性别'])
+        cov.append([age, sex])
+        y.append(label_map[r[label_name]])
+        rows.append(dict(subject_id=sid, center=c, diagnosis=r[label_name], age=age, sex=sex))
+        if names is None:
+            # 与前版相同：行序R1_L,R1_R,...,R7_L,R7_R。
+            # 无行标签的文件不能自动验证解剖行序，请自行确认。
+            rad_names, intra_names, inter_names = [], [], []
+            for i in range(14):
+                hemi = 'L' if i % 2 == 0 else 'R'
+                sub = i // 2 + 1
+                rad_names.extend(f'Rad_R{sub}_{hemi}_{col}' for col in tables[0].columns)
+                for j in range(14):
+                    th = 'L' if j % 2 == 0 else 'R'
+                    intra_names.append(f'Intra_R{sub}{hemi}-R{j // 2 + 1}{th}')
+                inter_names.extend(f'Inter_R{sub}{hemi}_{col}' for col in tables[2].columns)
+            names = [np.asarray(v, dtype=str) for v in [rad_names, intra_names, inter_names]]
+    if not rows:
+        raise ValueError('没有找到三个模态完整的患者。')
+    print(f'成功加载{len(rows)}人；文件不完整跳过{len(skipped)}人。')
+    if skipped:
+        print('前20个跳过ID：', skipped[:20])
+    return (*[clean_numeric(v) for v in arrays], clean_numeric(cov),
+            np.asarray(y, dtype=int), pd.DataFrame(rows), *names)
+
+
+# ==================== 3. 基模型Pipeline ====================
+class SVMOrPrior(ClassifierMixin, BaseEstimator):
+    """零特征时明确退回该折训练阳性比例，不人为强塞特征。"""
+    def __init__(self, C=1.0, gamma='scale', random_state=42):
+        self.C = C
+        self.gamma = gamma
+        self.random_state = random_state
+
+    def fit(self, X, y):
+        X, y = np.asarray(X), np.asarray(y, dtype=int)
+        if set(np.unique(y)) != {0, 1}:
+            raise ValueError('SVM训练部分必须包含两个类别。')
+        self.classes_ = np.array([0, 1])
+        self.n_features_in_ = X.shape[1]
+        self.prior_ = float(y.mean())
+        self.model_ = None
+        if X.shape[1]:
+            self.model_ = SVC(C=self.C, gamma=self.gamma, kernel='rbf',
+                              probability=True, class_weight='balanced',
+                              random_state=self.random_state, cache_size=256).fit(X, y)
+        return self
+
+    def predict_proba(self, X):
+        if X.shape[1] != self.n_features_in_:
+            raise ValueError('筛选后的特征数不一致。')
+        if self.model_ is None:
+            return np.tile([1-self.prior_, self.prior_], (len(X), 1))
+        return self.model_.predict_proba(X)
+
+    def predict(self, X):
+        return (self.predict_proba(X)[:, 1] >= .5).astype(int)
+
+
+def make_selector(seed):
+    kw = dict(C=C_SELECTOR, l1_ratio=L1_RATIO, solver='saga',
+              class_weight='balanced', max_iter=SELECTOR_MAX_ITER,
+              tol=1e-4, random_state=seed)
+    if Version(sklearn.__version__) < Version('1.8'):
+        kw['penalty'] = 'elasticnet'
+    return LogisticRegression(**kw)
+
+
+def make_base_pipeline(seed):
+    return Pipeline([
+        ('imputer', SimpleImputer(strategy='median', keep_empty_features=True)),
+        ('scaler', StandardScaler()),
+        ('select', SelectFromModel(make_selector(seed), threshold=SELECT_THRESHOLD)),
+        ('svm', SVMOrPrior(C=C_SVM, gamma=GAMMA_SVM, random_state=seed)),
+    ])
+
+
+def make_meta_pipeline(seed):
+    transforms = [('probabilities', 'passthrough', [0, 1, 2])]
+    if USE_COVARIATES:
+        transforms.append(('covariates', Pipeline([
+            ('imputer', SimpleImputer(strategy='median', keep_empty_features=True)),
+            ('scaler', StandardScaler()),
+        ]), [3, 4]))
+    kw = dict(C=C_META, solver='lbfgs', class_weight='balanced', max_iter=3000,
+              random_state=seed)
+    if Version(sklearn.__version__) >= Version('1.8'):
+        kw['l1_ratio'] = 0.0
+    else:
+        kw['penalty'] = 'l2'
+    return Pipeline([('preprocess', ColumnTransformer(transforms, remainder='drop')),
+                     ('lr', LogisticRegression(**kw))])
+
+
+def positive_probability(model, X):
+    col = np.flatnonzero(np.asarray(model.classes_) == 1)
+    if len(col) != 1:
+        raise RuntimeError('模型缺少阳性类别1。')
+    return model.predict_proba(X)[:, col[0]]
+
+
+def combine_meta(prob, cov):
+    return np.column_stack([prob, cov]) if USE_COVARIATES else prob.copy()
+
+
+def fit_base(X_fit, y_fit, seed, task, key, fold, folder):
+    """仅接收当前OOF训练部分，不能接收OOF验证集或最终测试集。"""
+    pipe = make_base_pipeline(seed)
+    score = np.nan
+    if USE_SEARCH:
+        if np.bincount(y_fit, minlength=2).min() < SEARCH_SPLITS:
+            raise ValueError('当前OOF训练部分人数不足以进行参数搜索。')
+        cv = StratifiedKFold(SEARCH_SPLITS, shuffle=True, random_state=seed)
+        search = GridSearchCV(pipe, SEARCH_GRID, scoring='roc_auc', cv=cv,
+                              refit=True, n_jobs=SEARCH_N_JOBS,
+                              pre_dispatch=SEARCH_N_JOBS, error_score='raise',
+                              return_train_score=False)
+        print(f'  {key}第{fold}折：搜索8组参数×{SEARCH_SPLITS}折...', flush=True)
+        search.fit(X_fit, y_fit)
+        # 这里只在当前OOF训练部分上refit，不是80%完整训练集重训。
+        pipe = search.best_estimator_
+        score = float(search.best_score_)
+        table = pd.DataFrame(search.cv_results_)
+        table['is_selected'] = np.arange(len(table)) == search.best_index_
+        save_csv(table.sort_values('rank_test_score'), folder / f'{key}_fold_{fold}_search.csv')
+    else:
+        pipe.fit(X_fit, y_fit)
+    p = pipe.get_params()
+    row = dict(task=task, modality=key, fold=fold,
+               C_selector=p['select__estimator__C'],
+               l1_ratio=p['select__estimator__l1_ratio'],
+               C_svm=p['svm__C'], gamma_svm=p['svm__gamma'],
+               mean_search_auc=score)
+    if USE_SEARCH:
+        print('  最佳参数：', row, flush=True)
+    return pipe, row
+
+
+# ==================== 4. 一个二分类任务 ====================
+def calculate_metrics(y, prob):
+    pred = (prob >= DECISION_THRESHOLD).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
+    return dict(ACC=float(accuracy_score(y, pred)), SEN=float(tp/(tp+fn)),
+                SPE=float(tn/(tn+fp)), AUC=float(roc_auc_score(y, prob)),
+                TN=int(tn), FP=int(fp), FN=int(fn), TP=int(tp))
+
+
+def run_task(task, pos, neg, X_all, cov_all, y_all, metadata, names, seed):
+    folder = OUTPUT_DIR / task.replace(' ', '_')
+    folder.mkdir(parents=True, exist_ok=True)
+    idx = np.flatnonzero(np.isin(y_all, [pos, neg]))
+    X = [a[idx] for a in X_all]
+    cov = cov_all[idx]
+    y = (y_all[idx] == pos).astype(int)
+    info = metadata.iloc[idx].reset_index(drop=True).copy()
+    tr, te = train_test_split(np.arange(len(y)), test_size=TEST_SIZE,
+                              stratify=y, random_state=seed)
+    if set(info.iloc[tr].subject_id) & set(info.iloc[te].subject_id):
+        raise RuntimeError('患者在训练和测试集中重叠。')
+    yt = y[tr]
+    if np.bincount(yt, minlength=2).min() < OOF_SPLITS or len(np.unique(y[te])) != 2:
+        raise ValueError('类别样本数不足，请检查样本数量。')
+    folds = list(StratifiedKFold(OOF_SPLITS, shuffle=True, random_state=seed)
+                 .split(np.zeros((len(tr), 1)), yt))
+    assignment = np.zeros(len(tr), dtype=int)
+    coverage = np.zeros(len(tr), dtype=int)
+    for f, (a, b) in enumerate(folds, 1):
+        assert not set(a) & set(b)
+        assignment[b] = f
+        coverage[b] += 1
+    if not np.all(coverage == 1):
+        raise RuntimeError('OOF必须每人恰好预测一次。')
+    split = info.copy()
+    split['binary_label'] = y
+    split['subset'] = 'test'
+    split['oof_fold'] = 0
+    split.loc[tr, 'subset'] = 'train'
+    split.loc[tr, 'oof_fold'] = assignment
+    save_csv(split, folder / 'patient_split.csv')
+    print(f'\n{task}：训练{len(tr)}人，测试{len(te)}人。', flush=True)
+    oof = np.full((len(tr), 3), np.nan)
+    models = {k: [] for k in MODALITY_KEYS}
+    counts, details, stability, parameter_rows = [], [], [], []
+    for m, key in enumerate(MODALITY_KEYS):
+        Xtrain = X[m][tr]
+        freq = np.zeros(Xtrain.shape[1], dtype=int)
+        for f, (a, b) in enumerate(folds, 1):
+            pipe, param = fit_base(Xtrain[a], yt[a], seed+m*100+f, task, key, f, folder)
+            parameter_rows.append(param)
+            oof[b, m] = positive_probability(pipe, Xtrain[b])
+            models[key].append(pipe)
+            selector = pipe.named_steps['select']
+            support = selector.get_support()
+            freq += support.astype(int)
+            coef = selector.estimator_.coef_[0]
+            n_iter = int(np.max(selector.estimator_.n_iter_))
+            converged = n_iter < SELECTOR_MAX_ITER
+            count = int(support.sum())
+            prior = pipe.named_steps['svm'].model_ is None
+            counts.append(dict(task=task, modality=MODALITY_NAMES[m], fold=f,
+                               fit_samples=len(a), validation_samples=len(b),
+                               original_features=Xtrain.shape[1], selected_features=count,
+                               selected_fraction=count/Xtrain.shape[1],
+                               selector_iterations=n_iter, selector_converged=converged,
+                               prior_only=prior))
+            for j in np.flatnonzero(support):
+                details.append(dict(task=task, modality=MODALITY_NAMES[m], fold=f,
+                                    feature=names[m][j], EN_coefficient=float(coef[j])))
+            print(f'  {MODALITY_NAMES[m]} 第{f}折：入选{count}/{Xtrain.shape[1]}，'
+                  f'迭代{n_iter}次，零特征退回先验={prior}', flush=True)
+            if not converged:
+                warnings.warn('Elastic Net达到迭代上限，请检查收敛；不要忽略该警告。')
+        for j, name in enumerate(names[m]):
+            stability.append(dict(task=task, modality=MODALITY_NAMES[m], feature=name,
+                                  selected_folds=int(freq[j]), selection_fraction=freq[j]/OOF_SPLITS))
+    if not np.isfinite(oof).all():
+        raise RuntimeError('OOF概率存在未填充项。')
+    Ztrain = combine_meta(oof, cov[tr])
+    meta = make_meta_pipeline(seed).fit(Ztrain, yt)
+
+    # 从这里开始仅预测，不再拟合任何基模型或元模型。
+    test_base = np.zeros((len(te), 3))
+    fold_table = info.iloc[te].reset_index(drop=True).copy()
+    for m, key in enumerate(MODALITY_KEYS):
+        pp = np.column_stack([positive_probability(p, X[m][te]) for p in models[key]])
+        test_base[:, m] = pp.mean(axis=1)
+        for f in range(OOF_SPLITS):
+            fold_table[f'{key}_fold_{f+1}_probability'] = pp[:, f]
+        fold_table[f'{key}_mean_probability'] = test_base[:, m]
+    Ztest = combine_meta(test_base, cov[te])
+    prob = positive_probability(meta, Ztest)
+    metrics = calculate_metrics(y[te], prob)
+    print('测试指标：', metrics)
+    train_table = info.iloc[tr].reset_index(drop=True).copy()
+    train_table['y_true'], train_table['oof_fold'] = yt, assignment
+    test_table = info.iloc[te].reset_index(drop=True).copy()
+    test_table['y_true'] = y[te]
+    for m, key in enumerate(MODALITY_KEYS):
+        train_table[f'{key}_oof_probability'] = oof[:, m]
+        test_table[f'{key}_mean_probability'] = test_base[:, m]
+    test_table['stacking_probability'] = prob
+    test_table['y_pred'] = (prob >= DECISION_THRESHOLD).astype(int)
+    save_csv(train_table, folder / 'train_oof_probabilities.csv')
+    save_csv(test_table, folder / 'test_predictions.csv')
+    save_csv(fold_table, folder / 'test_five_fold_probabilities.csv')
+    save_csv(pd.DataFrame(counts), folder / 'feature_counts.csv')
+    save_csv(pd.DataFrame(details, columns=['task', 'modality', 'fold', 'feature', 'EN_coefficient']),
+             folder / 'selected_features_by_fold.csv')
+    freq_table = pd.DataFrame(stability).sort_values(
+        ['modality', 'selected_folds', 'feature'], ascending=[True, False, True])
+    save_csv(freq_table, folder / 'feature_selection_frequency.csv')
+    save_csv(pd.DataFrame(parameter_rows), folder / 'base_parameters.csv')
+    meta_names = [f'{k}_probability' for k in MODALITY_KEYS]
+    if USE_COVARIATES:
+        meta_names += ['age_standardized', 'sex_standardized']
+    save_csv(pd.DataFrame({'meta_feature': meta_names, 'coefficient': meta.named_steps['lr'].coef_[0]}),
+             folder / 'LR_coefficients.csv')
+    save_csv(pd.DataFrame([dict(task=task, n_train=len(tr), n_test=len(te), **metrics)]),
+             folder / 'test_metrics.csv')
+    for modality in MODALITY_NAMES:
+        top = freq_table[(freq_table.modality == modality) & (freq_table.selected_folds > 0)].head(10)
+        print(f'\n{modality}入选频次前10项：\n{top.to_string(index=False)}')
+    # === 新增功能入口：只在原训练和原独立测试评估完成后解释已训练的模型 ===
+    if SHAP_ENABLED:
+        run_shap_extension(task=task, models=models, meta=meta,
+                           Xtrain=[a[tr] for a in X], cov_train=cov[tr],
+                           Xtest=[a[te] for a in X], cov_test=cov[te],
+                           ytest=y[te], test_metadata=info.iloc[te].reset_index(drop=True),
+                           feature_names=names, test_probs=prob, seed=seed, outfolder=folder)
+    return dict(task=task, positive_name=inv_label_map[pos], negative_name=inv_label_map[neg],
+                y_test=y[te], probability=prob, metrics=metrics, n_train=len(tr), n_test=len(te))
+
+
+# ==================== 5. 绘图与主程序 ====================
+def plot_results(results):
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9))
+    for col, (r, color) in enumerate(zip(results, ['#3E608D', '#CB9475', '#42949E'])):
+        ax = axes[0, col]
+        fpr, tpr, _ = roc_curve(r['y_test'], r['probability'])
+        ax.plot(fpr, tpr, color=color, linewidth=2.5, label=f"AUC = {r['metrics']['AUC']:.3f}")
+        ax.plot([0, 1], [0, 1], '--', color='#999999', linewidth=1)
+        ax.set(xlim=(0, 1), ylim=(0, 1.02), xlabel='False Positive Rate',
+               ylabel='True Positive Rate', title=r['task'])
+        ax.legend(loc='lower right')
+        ax.grid(alpha=.15)
+        cm = confusion_matrix(r['y_test'], r['probability'] >= DECISION_THRESHOLD, labels=[0, 1])
+        ax = axes[1, col]
+        ax.imshow(cm, cmap='Blues')
+        labels = [r['negative_name'], r['positive_name']]
+        ax.set_xticks([0, 1], labels=labels)
+        ax.set_yticks([0, 1], labels=labels)
+        ax.set_xlabel('Predicted label')
+        ax.set_ylabel('True label')
+        for i in range(2):
+            for j in range(2):
+                ax.text(j, i, str(cm[i, j]), ha='center', va='center', fontsize=18,
+                        color='white' if cm[i, j] > cm.max()/2 else 'black')
+        met = r['metrics']
+        ax.set_title(f"ACC={met['ACC']:.3f}  SEN={met['SEN']:.3f}  SPE={met['SPE']:.3f}")
+    fig.suptitle('Cingulate Cortex Stacking\nIndependent 20% Test Set', fontsize=17)
+    fig.tight_layout(rect=[0, 0, 1, .93])
+    fig.savefig(OUTPUT_DIR / 'test_evaluation.png', dpi=300, bbox_inches='tight')
+    fig.savefig(OUTPUT_DIR / 'test_evaluation.pdf', bbox_inches='tight')
+    plt.show()
+
+
+def main():
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    rad, intra, inter, cov, y, info, nr, ni, ne = load_data()
+    X, names = [rad, intra, inter], [nr, ni, ne]
+    for data, nn, modality in zip(X, names, MODALITY_NAMES):
+        if data.shape != (len(y), len(nn)) or len(set(nn)) != len(nn):
+            raise ValueError(f'{modality}数据行列或名称未对齐。')
+        print(modality, data.shape)
+    save_csv(info, OUTPUT_DIR / 'loaded_patients.csv')
+    config = dict(use_search=USE_SEARCH, random_state=RANDOM_STATE, test_size=TEST_SIZE,
+                  oof_splits=OOF_SPLITS, selector='ElasticNet LogisticRegression',
+                  C_selector=C_SELECTOR, l1_ratio=L1_RATIO, threshold=SELECT_THRESHOLD,
+                  C_svm=C_SVM, gamma_svm=GAMMA_SVM, C_meta=C_META,
+                  search_grid=SEARCH_GRID if USE_SEARCH else None,
+                  search_splits=SEARCH_SPLITS if USE_SEARCH else None,
+                  sklearn_version=sklearn.__version__, use_covariates=USE_COVARIATES,
+                  decision_threshold=DECISION_THRESHOLD,
+                  test_prediction='mean_of_five_fold_models')
+    (OUTPUT_DIR / 'config.json').write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
+    print('运行设置：', config)
+    results = [run_task(task, pos, neg, X, cov, y, info, names, RANDOM_STATE+i)
+               for i, (task, pos, neg) in enumerate(TASKS)]
+    summary = pd.DataFrame([dict(task=r['task'], n_train=r['n_train'], n_test=r['n_test'],
+                                 **r['metrics']) for r in results])
+    save_csv(summary, OUTPUT_DIR / 'all_tasks_test_metrics.csv')
+    print('\n三个任务独立测试指标：\n', summary.to_string(index=False))
+    print('输出目录：', OUTPUT_DIR)
+    plot_results(results)
+
+
+
+# ============================================================================
+# 追加功能：分组近似 SHAP，解释原始影像特征 -> 15个SVM -> 原LR的完整预测函数
+# 不替换、重拟合或改动原先任何模型；仅在每个任务训练结束、测试预测完成后执行。
+# 说明：每模态只逐一解释在训练折中高频入选的候选特征；其余影像特征合为一个组。
+#       因此并非对全部4102个原始特征逐一计算精确SHAP。
+# ============================================================================
+SHAP_ENABLED = True
+SHAP_FEATURES_PER_MODALITY = 10    # 每模态候选原始特征上限，可调为15
+SHAP_EXPLAIN_SIZE = 40            # 独立测试集解释人数：40/60，人数越多越慢
+SHAP_PERMUTATIONS = 3            # 置换轮数：3为快速预览，10-20更稳定
+SHAP_BEE_TOP_N = 10
+SHAP_LOCAL_TOP_N = 10
+SHAP_SEED = 2026
+SHAP_MISSING_SENTINEL = -1e30
+
+def beautify_shap_axes(ax):
+    """统一放大SHAP图字号，仅影响当前图。"""
+
+    # 横纵坐标标题
+    ax.xaxis.label.set_size(16)
+    ax.yaxis.label.set_size(16)
+
+    # 横坐标刻度
+    ax.tick_params(
+        axis="x",
+        labelsize=14,
+        length=5,
+        width=1.1
+    )
+
+    # 纵坐标特征名称
+    ax.tick_params(
+        axis="y",
+        labelsize=14,
+        length=4,
+        width=1.0
+    )
+
+    # 图标题
+    ax.title.set_fontsize(17)
+    ax.title.set_fontweight("bold")
+
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+def shap_col_median(arr):
+    """训练集列中位数；全缺失列用0作为可显式预测的参考值。"""
+    a = np.asarray(arr, dtype=float)
+    median = pd.DataFrame(a).median(axis=0, skipna=True).to_numpy(dtype=float)
+    return np.where(np.isfinite(median), median, 0.0)
+
+
+def shap_rank_candidates(models, feature_names):
+    """严格使用原已拟合的折模型计算频次，不使用测试标签或测试SHAP挑选特征。"""
+    output = []
+    audit = []
+    for m, key in enumerate(MODALITY_KEYS):
+        n = len(feature_names[m])
+        frequency = np.zeros(n, dtype=int)
+        coef_size = np.zeros(n, dtype=float)
+        for pipe in models[key]:
+            sel = pipe.named_steps['select']
+            keep = sel.get_support()
+            frequency += keep.astype(int)
+            coef_size += np.abs(sel.estimator_.coef_[0])
+        # 首先根据入选次数排序；同频次情况下按平均Elastic Net |coefficient| 排序。
+        ranking = np.lexsort((-coef_size, -frequency))
+        chosen = [int(j) for j in ranking if frequency[j] > 0][:SHAP_FEATURES_PER_MODALITY]
+        for j in chosen:
+            output.append(dict(modality_index=m, feature_index=j,
+                               name=f'{key}: {feature_names[m][j]}',
+                               raw_name=str(feature_names[m][j]),
+                               selected_folds=int(frequency[j]),
+                               mean_abs_elasticnet_coefficient=float(coef_size[j] / len(models[key]))))
+            audit.append(dict(modality=key, feature=feature_names[m][j],
+                              selected_folds=int(frequency[j]),
+                              mean_abs_elasticnet_coefficient=float(coef_size[j] / len(models[key]))))
+    return output, pd.DataFrame(audit)
+
+
+def shap_group_label(feature, modality_index):
+    """根据本代码原有命名规则将解释量汇总到脑区；连接边的贡献各分50%。"""
+    s = str(feature)
+    if modality_index == 0 and s.startswith('Rad_'):
+        parts = s.split('_')
+        if len(parts) >= 4:
+            return [(f'CG {parts[1]}{parts[2]}', 1.0)]
+    if modality_index == 1 and s.startswith('Intra_'):
+        parts = s[len('Intra_'):].split('-', 1)
+        if len(parts) == 2:
+            return [(f'CG {parts[0]}', .5), (f'CG {parts[1]}', .5)]
+    if modality_index == 2 and s.startswith('Inter_'):
+        parts = s[len('Inter_'):].split('_', 1)
+        if len(parts) == 2:
+            return [(f'CG {parts[0]}', .5), (parts[1], .5)]
+    return [(s, 1.0)]
+
+
+def shap_is_individual_imaging_feature(label):
+    """只保留单独的影像特征，排除协变量和剩余特征合并组。"""
+    label = str(label)
+
+    return not (
+        label.startswith("Covariate:")
+        or label.startswith("Other imaging features")
+        or label.startswith("Other image features")
+    )
+
+
+def shap_imaging_order(scores, labels, top_n=None):
+    """按贡献大小排序，但只允许单独的影像特征参与。"""
+    scores = np.asarray(scores, dtype=float)
+
+    eligible = np.array(
+        [
+            i for i, label in enumerate(labels)
+            if shap_is_individual_imaging_feature(label)
+        ],
+        dtype=int
+    )
+
+    order = eligible[
+        np.argsort(-scores[eligible], kind="stable")
+    ]
+
+    if top_n is not None:
+        order = order[:top_n]
+
+    return order
+
+def shap_plot_swarm(shap_values, feature_vals, labels, train_vals, out, title):
+    """近似论文示例的SHAP蜂群图；未筛特征组合色是灰色而非虚构高低值。"""
+    from matplotlib.colors import Normalize
+    from matplotlib.cm import ScalarMappable
+    import matplotlib
+    mean_abs = np.abs(shap_values).mean(axis=0)
+    order = shap_imaging_order(mean_abs, labels, SHAP_BEE_TOP_N)
+    rng = np.random.default_rng(SHAP_SEED)
+    n = len(order)
+    fig, ax = plt.subplots(figsize=(13, 7.5))
+    cmap = matplotlib.colormaps['coolwarm']
+    for yi, col in enumerate(order[::-1]):
+        vals = shap_values[:, col]
+        offsets = rng.normal(0, .10, size=len(vals))
+        if labels[col] == 'Other imaging features (pooled)':
+            ax.scatter(vals, yi+offsets, color='#7A7A7A', s=17, alpha=.65, linewidths=0)
+        else:
+            finite_tr = train_vals[col][np.isfinite(train_vals[col])]
+            if len(finite_tr):
+                lo, hi = np.percentile(finite_tr, [5, 95])
+                if hi <= lo:
+                    lo, hi = float(np.min(finite_tr)), float(np.max(finite_tr))
+                if hi <= lo:
+                    hi = lo + 1.0
+            else:
+                lo, hi = 0.0, 1.0
+            xx = feature_vals[:, col]
+            color_num = np.where(np.isfinite(xx), (xx-lo)/(hi-lo), .5)
+            ax.scatter(vals, yi+offsets, c=np.clip(color_num, 0, 1),
+                       cmap=cmap, vmin=0, vmax=1, s=17, alpha=.78, linewidths=0)
+    ax.axvline(0, color='#777777', lw=1)
+    ax.set_yticks(np.arange(n))
+    ax.set_yticklabels([labels[j] for j in order[::-1]], fontsize=9)
+    ax.set_xlabel('Grouped SHAP value')
+    ax.set_title(f'SHAP summary: {title}', fontsize=13, weight='bold')
+    ax.grid(axis='x', alpha=.12)
+    ax.set_axisbelow(True)
+    cb = fig.colorbar(ScalarMappable(norm=Normalize(0, 1), cmap=cmap), ax=ax, fraction=.025, pad=.025)
+    cb.set_label('Feature value (low → high; pooled group in gray)')
+    cb.ax.tick_params(labelsize=13)
+    cb.set_ticks([0, .5, 1]); cb.set_ticklabels(['Low', 'Mid', 'High'])
+    beautify_shap_axes(ax)
+    fig.tight_layout()
+    for suffix in ['png', 'pdf']:
+        fig.savefig(out.with_suffix('.' + suffix), dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+
+def shap_plot_regions(values, candidate, labels, out, title):
+    """
+    单个影像特征SHAP重要性条形图。
+
+    与蜂群图统一：
+    1. 使用相同的特征名称。
+    2. 按mean(|SHAP|)从大到小排序。
+    3. 使用SHAP_BEE_TOP_N控制显示数量。
+    4. 排除年龄、性别和Other合并项。
+    5. 不进行脑区汇总或连接端点贡献分摊。
+
+    保留原函数签名，原调用代码无需修改。
+    """
+    values = np.asarray(values, dtype=float)
+
+    if values.ndim != 2 or values.shape[1] != len(labels):
+        raise ValueError("SHAP矩阵列数与特征名称数量不一致。")
+
+    mean_abs = np.abs(values).mean(axis=0)
+
+    # 只保留三个模态中单独的影像特征。
+    eligible = np.array(
+        [
+            j for j, name in enumerate(labels)
+            if not (
+                str(name).startswith("Covariate:")
+                or str(name).startswith("Other imaging features")
+                or str(name).startswith("Other image features")
+            )
+        ],
+        dtype=int
+    )
+
+    if len(eligible) == 0:
+        print(f"[SHAP] {title}：没有可绘制的单独影像特征。")
+        return
+
+    # 与上一条回复中的蜂群图排序规则一致。
+    order = eligible[
+        np.argsort(-mean_abs[eligible], kind="stable")
+    ]
+
+    # 完整排名表：保留原始特征名称，不转换成CG脑区标签。
+    table = pd.DataFrame({
+        "rank": np.arange(1, len(order) + 1),
+        "feature": [labels[j] for j in order],
+        "mean_abs_SHAP": mean_abs[order]
+    })
+
+    # 为兼容原调用，保留原输出文件路径。
+    save_csv(table, out.with_suffix(".csv"))
+
+    # 和蜂群图显示相同数量的特征。
+    shown = table.head(SHAP_BEE_TOP_N).iloc[::-1]
+
+    fig, ax = plt.subplots(figsize=(13, 7.5))
+
+    positions = np.arange(len(shown))
+
+    ax.barh(
+        positions,
+        shown["mean_abs_SHAP"].to_numpy(),
+        color="#E69F00",
+        height=0.72
+    )
+
+    ax.set_yticks(positions)
+    ax.set_yticklabels(
+        shown["feature"].tolist(),
+        fontsize=9
+    )
+
+    ax.set_xlabel(
+        "Mean |SHAP value| (positive-class log-odds units)"
+    )
+
+    ax.set_title(
+        f"Individual imaging feature importance: {title}",
+        fontsize=13,
+        weight="bold"
+    )
+
+    ax.set_xlim(left=0)
+    ax.grid(axis="x", alpha=0.14)
+    ax.set_axisbelow(True)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    beautify_shap_axes(ax)
+    fig.tight_layout()
+
+    for suffix in ["png", "pdf"]:
+        fig.savefig(
+            out.with_suffix("." + suffix),
+            dpi=300,
+            bbox_inches="tight"
+        )
+
+    plt.close(fig)
+
+
+def shap_plot_local(sv, labels, out, title, baseline_logit, actual_logit, sid, proba):
+    """单个高预测概率阳性病例，正值提高阳性log odds，负值降低。"""
+    order = shap_imaging_order(np.abs(sv), labels, SHAP_LOCAL_TOP_N)[::-1]
+    fig, ax = plt.subplots(figsize=(13, 7.5))
+    selected = sv[order]
+    ax.barh(
+        range(len(order)),
+        selected,
+        color=np.where(
+            selected >= 0,
+            "#FDCA26",  # 正贡献：黄色，提高阳性类别的预测倾向
+            "#0D0887"  # 负贡献：深蓝紫色，降低阳性类别的预测倾向
+        ),
+        height=0.73
+    )
+    ax.axvline(0, color='#555555', linewidth=.9)
+    ax.set_yticks(range(len(order))); ax.set_yticklabels([labels[j] for j in order], fontsize=9)
+    ax.set_xlabel('Grouped SHAP contribution to positive-class log odds')
+    ax.set_title(f'{title}\nsubject={sid} | Predicted positive P={proba:.3f} | '
+                 f'log odds={actual_logit:.3f} (ref={baseline_logit:.3f})', fontsize=11, weight='bold')
+    cov_sum = sum(float(sv[j]) for j, label in enumerate(labels) if label.startswith('Covariate:'))
+    ax.text(0, -.16, f'Covariates excluded from ranking; combined contribution = {cov_sum:+.3f}',
+            transform=ax.transAxes, fontsize=9)
+    ax.grid(axis='x', alpha=.13); ax.set_axisbelow(True)
+    beautify_shap_axes(ax)
+    fig.tight_layout()
+    for suffix in ['png', 'pdf']:
+        fig.savefig(out.with_suffix('.' + suffix), dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+
+def run_shap_extension(task, models, meta, Xtrain, cov_train, Xtest, cov_test,
+                       ytest, test_metadata, feature_names, test_probs, seed, outfolder):
+    """完整预测链 + 有限个可解释变量、所有其他影像特征作为一个组合变量。"""
+    import shap
+    from scipy.special import expit
+
+    folder = outfolder / 'shap'
+    folder.mkdir(parents=True, exist_ok=True)
+    if not any(len(models[k]) for k in MODALITY_KEYS):
+        raise RuntimeError('SHAP需要已经拟合的五折SVM模型。')
+    print(f'\n[SHAP] {task}: preparing end-to-end *grouped* explanation...', flush=True)
+    candidate, candidate_df = shap_rank_candidates(models, feature_names)
+    if not candidate:
+        print('[SHAP] 无任何入选特征。跳过当前任务。', flush=True)
+        return
+    save_csv(candidate_df, folder / 'shap_candidate_features.csv')
+
+    raw_base = [shap_col_median(x) for x in Xtrain]
+    cov_base = shap_col_median(cov_train)
+    include_cov = USE_COVARIATES
+    n_image = len(candidate)
+    names = [q['name'] for q in candidate]
+    if include_cov:
+        names += ['Covariate: Age', 'Covariate: Sex']
+    # 一个不可拆分的组合变量：所有未进入候选清单的原始影像特征。
+    other_col = len(names)
+    names += ['Other imaging features (pooled)']
+    p = len(names)
+    baseline = np.zeros(p, dtype=float)
+    train_vals = []
+    for k, feat in enumerate(candidate):
+        m, j = feat['modality_index'], feat['feature_index']
+        baseline[k] = raw_base[m][j]
+        train_vals.append(Xtrain[m][:, j].astype(float))
+    if include_cov:
+        baseline[n_image:n_image+2] = cov_base
+        train_vals += [cov_train[:, 0].astype(float), cov_train[:, 1].astype(float)]
+    baseline[other_col] = 0.0
+    train_vals.append(np.array([0., 1.]))
+
+    # 预先按模态存候选列。其余原始影像列仍输入已训练的SVM，并未删减模型本身。
+    locs_by_modality = [[], [], []]
+    for k, feat in enumerate(candidate):
+        locs_by_modality[feat['modality_index']].append((k, feat['feature_index']))
+
+    def model_raw_logits(z, patient_raw=None, patient_cov=None):
+        """z的一个候选集 + 其余影像特征合并开关 -> 全量影像 -> 15 SVM -> LR logit。"""
+        z = np.atleast_2d(np.asarray(z, dtype=float))
+        n_batch = z.shape[0]
+        other_on = z[:, other_col] >= .5
+        p3 = np.zeros((n_batch, 3), dtype=float)
+        for m, key in enumerate(MODALITY_KEYS):
+            x = np.tile(raw_base[m], (n_batch, 1))
+            if patient_raw is not None and other_on.any():
+                x[other_on] = patient_raw[m]
+            for zindex, rawindex in locs_by_modality[m]:
+                part = z[:, zindex]
+                x[:, rawindex] = np.where(part == SHAP_MISSING_SENTINEL, np.nan, part)
+            p3[:, m] = np.column_stack(
+                [positive_probability(fitted, x) for fitted in models[key]]
+            ).mean(axis=1)
+        if include_cov:
+            cov = z[:, n_image:n_image+2].copy()
+            cov[cov == SHAP_MISSING_SENTINEL] = np.nan
+        else:
+            cov = np.tile(cov_base, (n_batch, 1))
+        Z = combine_meta(p3, cov)
+        return np.asarray(meta.decision_function(Z), dtype=float).ravel()
+
+    def full_subject_logits(i):
+        pp = np.array([[np.mean([positive_probability(b, Xtest[m][i:i+1])[0]
+                                  for b in models[k]]) for m, k in enumerate(MODALITY_KEYS)]])
+        zz = combine_meta(pp, cov_test[i:i+1])
+        return float(np.asarray(meta.decision_function(zz)).ravel()[0])
+
+    def player_for_patient(i):
+        z = baseline.copy()
+        for k, feat in enumerate(candidate):
+            raw = Xtest[feat['modality_index']][i, feat['feature_index']]
+            z[k] = float(raw) if np.isfinite(raw) else SHAP_MISSING_SENTINEL
+        if include_cov:
+            for j in range(2):
+                val = cov_test[i, j]
+                z[n_image+j] = float(val) if np.isfinite(val) else SHAP_MISSING_SENTINEL
+        z[other_col] = 1.0
+        return z
+
+    # 先检查重新调用的全链预测与原程序的测试预测逐患者一致。
+    probes = [0, len(ytest)//2, len(ytest)-1]
+    for i in set(probes):
+        target = full_subject_logits(i)
+        got = float(model_raw_logits(player_for_patient(i)[None, :],
+                                     [Xtest[m][i] for m in range(3)], cov_test[i])[0])
+        if not np.allclose(target, got, atol=1e-7, rtol=1e-7):
+            raise AssertionError('SHAP完整预测链与原Stacking输出不一致。')
+        if not np.allclose(expit(target), test_probs[i], atol=1e-7):
+            raise AssertionError('SHAP预测与原保存的测试概率不一致。')
+
+    rng = np.random.default_rng(SHAP_SEED+seed)
+    all_test = np.arange(len(ytest))
+    chosen = []
+    for cls in [0, 1]:
+        subset = all_test[ytest == cls]
+        if len(subset):
+            take = min(len(subset), max(1, SHAP_EXPLAIN_SIZE//2))
+            chosen.extend(rng.choice(subset, size=take, replace=False).tolist())
+    if len(chosen) < min(SHAP_EXPLAIN_SIZE, len(ytest)):
+        remain = np.setdiff1d(all_test, chosen)
+        chosen += rng.choice(remain, size=min(SHAP_EXPLAIN_SIZE-len(chosen), len(remain)), replace=False).tolist()
+
+    # 局部图：优先选真实阳性且预测>=0.5的最高分患者；只用于解释示例，无训练用途。
+    tp = all_test[(ytest == 1) & (test_probs >= DECISION_THRESHOLD)]
+    pos_ids = tp if len(tp) else all_test[ytest == 1]
+    if len(pos_ids):
+        selected_person = int(pos_ids[np.argmax(test_probs[pos_ids])])
+    else:
+        selected_person = int(np.argmax(test_probs))
+    if selected_person not in chosen:
+        chosen[-1] = selected_person
+    chosen = list(dict.fromkeys(chosen))
+
+    baseline_logit = float(model_raw_logits(baseline[None,:])[0])
+    shap_matrix, feature_matrix, records = [], [], []
+    for rank, i in enumerate(chosen, start=1):
+        patient = [Xtest[m][i] for m in range(3)]
+        f = lambda z: model_raw_logits(z, patient_raw=patient, patient_cov=cov_test[i])
+        # 参考向量来自原训练集；约40个玩家，不是4102维暴力组合。
+        explainer = shap.PermutationExplainer(f, baseline.reshape(1, -1), seed=SHAP_SEED+seed)
+        raw = player_for_patient(i)
+        evals = (2*p+1)*SHAP_PERMUTATIONS
+        explanation = explainer(raw.reshape(1,-1), max_evals=evals, silent=True)
+        phi = np.asarray(explanation.values, dtype=float).reshape(-1)
+        base_log = float(np.asarray(explanation.base_values).reshape(-1)[0])
+        actual_log = full_subject_logits(i)
+        resid = abs((base_log + np.sum(phi)) - actual_log)
+        if resid > 1e-4:
+            warnings.warn(f'SHAP局部可加性检验误差偏大: {resid:.5g}')
+        shap_matrix.append(phi)
+        feature_matrix.append(raw)
+        records.append(dict(subject_id=str(test_metadata.iloc[i]['subject_id']),
+                            original_test_index=i, y_true=int(ytest[i]),
+                            positive_probability=float(test_probs[i]),
+                            baseline_log_odds=base_log, prediction_log_odds=actual_log,
+                            reconstruction_error=resid))
+        if rank == 1 or rank % 5 == 0 or rank == len(chosen):
+            print(f'  [SHAP] {task}: {rank}/{len(chosen)} explained', flush=True)
+    values = np.asarray(shap_matrix)
+    feat_values = np.asarray(feature_matrix)
+    patient_records = pd.DataFrame(records)
+    save_csv(patient_records, folder / 'shap_explained_subjects.csv')
+    importance = pd.DataFrame({
+        "feature": names,
+        "mean_abs_shap": np.abs(values).mean(axis=0),
+        "mean_signed_shap": values.mean(axis=0)
+    })
+
+    # 只有单独的影像特征可以进入排名。
+    is_individual = importance["feature"].map(
+        shap_is_individual_imaging_feature
+    )
+
+    imaging = (
+        importance.loc[is_individual]
+        .sort_values(
+            "mean_abs_shap",
+            ascending=False,
+            kind="stable"
+        )
+        .reset_index(drop=True)
+        .copy()
+    )
+
+    imaging.insert(
+        0, "rank", np.arange(1, len(imaging) + 1)
+    )
+
+    save_csv(
+        imaging,
+        folder / "shap_feature_importance.csv"
+    )
+
+    # 协变量和Other组仅保存原始贡献，不排名、不绘图。
+    # 保留这些数值是为了核验完整预测的贡献之和。
+    save_csv(
+        importance.loc[~is_individual],
+        folder / "shap_excluded_contributions_unranked.csv"
+    )
+
+    save_csv(
+        importance,
+        folder / "shap_all_contributions_unranked.csv"
+    )
+
+    feat_values[
+        feat_values == SHAP_MISSING_SENTINEL
+        ] = np.nan
+    save_csv(pd.concat([patient_records, pd.DataFrame(values, columns=names)], axis=1), folder / 'shap_values_by_subject.csv')
+    shap_plot_swarm(values, feat_values, names, train_vals,
+                    folder/'figure_A_SHAP_beeswarm', task)
+    shap_plot_regions(values, candidate, names,
+                      folder/'figure_B_regional_SHAP', task)
+    local_row = chosen.index(selected_person)
+    sid = str(test_metadata.iloc[selected_person]['subject_id'])
+    local_table = pd.DataFrame({
+        "feature": names,
+        "shap_value": values[local_row],
+        "abs_shap": np.abs(values[local_row])
+    })
+
+    keep = local_table["feature"].map(
+        shap_is_individual_imaging_feature
+    )
+
+    local_table = (
+        local_table.loc[keep]
+        .sort_values(
+            "abs_shap",
+            ascending=False,
+            kind="stable"
+        )
+        .reset_index(drop=True)
+        .copy()
+    )
+
+    local_table.insert(
+        0, "rank", np.arange(1, len(local_table) + 1)
+    )
+
+    save_csv(
+        local_table,
+        folder / "shap_local_imaging_rank.csv"
+    )
+    case_title = ('Representative high-risk positive prediction' if len(tp)
+                  else 'Representative positive-class patient')
+    shap_plot_local(values[local_row], names, folder/'figure_C_high_risk_patient',
+                    f'{case_title}: {task}',
+                    baseline_logit, full_subject_logits(selected_person), sid,
+                    float(test_probs[selected_person]))
+    print(f'[SHAP] {task}: 3 figures (PNG + PDF) and numeric CSVs saved at {folder}', flush=True)
+    print('  REMINDER: per-feature SHAP is conditional on a coarsened game: '
+          'remaining image features are pooled into one player; not full 4102-feature SHAP.')
+
+
+if __name__ == '__main__':
+    main()
