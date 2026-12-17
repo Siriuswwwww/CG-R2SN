@@ -55,9 +55,3 @@ $py = 'python'
 - 整理时仅在副本中修复 E2 集成1.0.py 的 p ipe 拼写，给主流程及 E6/E7 入口增加路径配置和导入保护。未修改原实验文件。
 - 已完成 Python 编译、16 项路径存在性检查和模拟数据测试。test_synthetic.py 检查三组 BH 校正、单分支 Elastic Net 与五折 SVM、AUC 和 SHAP 加和性质。未使用患者数据重跑全流程，未验证所有历史版本、MATLAB 和 CUDA。
 
-
-## ARIS 论文工作流
-
-[项目说明](ARIS/COURSE.md) · [197 个技能](ARIS/skills) · [辅助工具](ARIS/tools) · [论文计划](ARIS/PAPER_PLAN.md) · [下载 ARIS 压缩包](https://github.com/Siriuswwwww/CG-R2SN/raw/refs/heads/main/ARIS-CG-R2SN.zip)
-
-此处保留课程使用的 [ARIS](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep) 快照和论文规划记录。根目录 MANIFEST.csv 对应最初的实验代码版本，不包含后续添加的工作流。分类与统计测试可独立运行。
